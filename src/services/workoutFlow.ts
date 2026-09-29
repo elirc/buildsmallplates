@@ -87,7 +87,9 @@ export interface FinishOutcome {
  * a program session, and evaluate milestones.
  */
 export function completeWorkout(workout: WorkoutRecord, note = ''): FinishOutcome {
-  finishWorkout(workout.id, note);
+  if (!finishWorkout(workout.id, note)) {
+    return { progressionEvents: [], milestones: [] };
+  }
 
   let progressionEvents: ProgressionEvent[] = [];
   const run = getActiveRun();

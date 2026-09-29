@@ -99,7 +99,9 @@ export function ActiveWorkoutScreen() {
           text: 'Discard',
           style: 'destructive',
           onPress: () => {
-            deleteWorkout(workout.id);
+            if (!deleteWorkout(workout.id)) {
+              Alert.alert('Already removed', 'This workout was already deleted; the list will refresh.');
+            }
             navigation.goBack();
           },
         },
@@ -257,7 +259,9 @@ export function ActiveWorkoutScreen() {
                   text: 'Discard',
                   style: 'destructive',
                   onPress: () => {
-                    deleteWorkout(workout.id);
+                    if (!deleteWorkout(workout.id)) {
+                      Alert.alert('Already removed', 'This workout was already deleted; the list will refresh.');
+                    }
                     navigation.goBack();
                   },
                 },
@@ -380,7 +384,10 @@ function SetEditorSheet({
               kind="destructive"
               title="delete set"
               onPress={() => {
-                deleteSet(set.id);
+                // The repository reports whether a row changed; a false means another screen removed it first.
+                if (!deleteSet(set.id)) {
+                  Alert.alert('Already removed', 'This set was already removed; the workout will re-query.');
+                }
                 onClose();
               }}
             />

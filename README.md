@@ -10,7 +10,7 @@ One-time purchase model. No servers. No tracking. The app tells you what to lift
 - **React Navigation** — bottom tabs + native stack (full-screen workout modal)
 - **react-native-svg** — live barbell plate rendering + progress sparklines
 - **expo-haptics** — central `Haptic` service; every meaningful interaction has feedback
-- **Vitest** — 70 unit tests over the pure core (no RN imports in `core/`, `engine/`, `content/`)
+- **Vitest** — 92 tests across core calculations, repository seams and workout orchestration; see the [verification record](astraupskill/VERIFICATION.md) for the captured command and limits
 
 ## Layout
 
@@ -49,3 +49,7 @@ npm start         # Expo dev server (scan with Expo Go on iPhone)
 - Trial: 14 days fully unlocked; afterwards logging locks but **history and export
   stay available forever**. Purchase flow is a stubbed seam for the store IAP.
 - Missed days are silent. No streaks, no shame. PRs and progressions get celebrated.
+
+## CRUD learning course
+
+Start with [astraupskill/README.md](astraupskill/README.md) for nine source-grounded guides, before-and-after examples, progressive exercises and worked test solutions. Exact original repository and service snapshots support comparison.

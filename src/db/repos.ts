@@ -7,6 +7,7 @@ import { DEFAULT_GYM_KG, DEFAULT_LB_PLATES, GymProfile, LB } from '../core/plate
 import { Unit } from '../core/units';
 import { RunState, SetKind } from '../engine/types';
 import { getDb, newId } from './database';
+import { assertValidSetNumber, SetNumericField } from '../core/setValidation';
 
 // ---- change notification (useSyncExternalStore-compatible) ----
 
@@ -189,11 +190,12 @@ export function getActiveRun(): ProgramRunRecord | null {
 export function startRun(state: RunState): ProgramRunRecord {
   const db = getDb();
   const id = newId();
+  const startedAt = Date.now();
   db.withTransactionSync(() => {
     db.runSync('UPDATE program_runs SET is_active = 0');
     db.runSync(
       'INSERT INTO program_runs (id, program_id, program_version, started_at, state_json, is_active) VALUES (?, ?, ?, ?, ?, 1)',
-      [id, state.programId, state.programVersion, Date.now(), JSON.stringify(state)],
+      [id, state.programId, state.programVersion, startedAt, JSON.stringify(state)],
     );
   });
   bump();
@@ -201,7 +203,7 @@ export function startRun(state: RunState): ProgramRunRecord {
     id,
     programId: state.programId,
     programVersion: state.programVersion,
-    startedAt: Date.now(),
+    startedAt,
     state,
     isActive: true,
   };
@@ -431,7 +433,7 @@ export function createWorkout(params: {
 export function updateSet(
   setId: string,
   fields: Partial<Pick<SetRecord, 'actualWeightKg' | 'actualReps' | 'rpe' | 'isFailure' | 'completedAt' | 'note' | 'kind'>>,
-): void {
+): boolean {
   const cols: string[] = [];
   const vals: (string | number | null)[] = [];
   const mapping: Record<string, string> = {
@@ -443,17 +445,26 @@ export function updateSet(
     note: 'note',
     kind: 'kind',
   };
+  // One pass over the mapping: validate as we bind, so the validated fields and the bound
+  // columns are the same list by construction and cannot drift apart.
+  const nonNumeric = new Set(['note', 'kind', 'isFailure', 'completedAt']);
   for (const [k, col] of Object.entries(mapping)) {
-    if (k in fields) {
-      cols.push(`${col} = ?`);
-      const v = (fields as Record<string, unknown>)[k];
-      vals.push(typeof v === 'boolean' ? (v ? 1 : 0) : (v as string | number | null));
+    if (!(k in fields)) continue;
+    const v = (fields as Record<string, unknown>)[k];
+    if (v === undefined) continue;
+    if (v !== null && !nonNumeric.has(k)) {
+      if (typeof v !== 'number') throw new Error(`${k} must be a number`);
+      assertValidSetNumber(k as SetNumericField, v);
     }
+    cols.push(`${col} = ?`);
+    vals.push(typeof v === 'boolean' ? (v ? 1 : 0) : (v as string | number | null));
   }
-  if (cols.length === 0) return;
+  if (cols.length === 0) return false;
   vals.push(setId);
-  getDb().runSync(`UPDATE set_entries SET ${cols.join(', ')} WHERE id = ?`, vals);
+  const result = getDb().runSync(`UPDATE set_entries SET ${cols.join(', ')} WHERE id = ?`, vals);
+  if (result.changes === 0) return false;
   bump();
+  return true;
 }
 
 export function addSetToEntry(entryId: string, exerciseId: string, set: NewSetInput): void {
@@ -470,9 +481,11 @@ export function addSetToEntry(entryId: string, exerciseId: string, set: NewSetIn
   bump();
 }
 
-export function deleteSet(setId: string): void {
-  getDb().runSync('DELETE FROM set_entries WHERE id = ?', [setId]);
+export function deleteSet(setId: string): boolean {
+  const result = getDb().runSync('DELETE FROM set_entries WHERE id = ?', [setId]);
+  if (result.changes === 0) return false;
   bump();
+  return true;
 }
 
 export function addEntryToWorkout(workoutId: string, entry: NewEntryInput): void {
@@ -498,26 +511,31 @@ export function addEntryToWorkout(workoutId: string, entry: NewEntryInput): void
   bump();
 }
 
-export function deleteEntry(entryId: string): void {
-  getDb().runSync('DELETE FROM exercise_entries WHERE id = ?', [entryId]);
+export function deleteEntry(entryId: string): boolean {
+  const result = getDb().runSync('DELETE FROM exercise_entries WHERE id = ?', [entryId]);
+  if (result.changes === 0) return false;
   bump();
+  return true;
 }
 
-export function finishWorkout(workoutId: string, note = ''): void {
+export function finishWorkout(workoutId: string, note = ''): boolean {
   const now = Date.now();
   const db = getDb();
   const w = db.getFirstSync<WorkoutRow>('SELECT * FROM workouts WHERE id = ?', [workoutId]);
-  if (!w) return;
+  if (!w || w.is_completed === 1) return false;
   db.runSync(
     'UPDATE workouts SET is_completed = 1, finished_at = ?, duration_seconds = ?, note = ? WHERE id = ?',
     [now, Math.max(0, Math.round((now - w.started_at) / 1000)), note, workoutId],
   );
   bump();
+  return true;
 }
 
-export function deleteWorkout(workoutId: string): void {
-  getDb().runSync('DELETE FROM workouts WHERE id = ?', [workoutId]);
+export function deleteWorkout(workoutId: string): boolean {
+  const result = getDb().runSync('DELETE FROM workouts WHERE id = ?', [workoutId]);
+  if (result.changes === 0) return false;
   bump();
+  return true;
 }
 
 // ---- per-exercise history / PRs ----

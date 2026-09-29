@@ -87,7 +87,9 @@ export function WorkoutDetailScreen() {
                 text: 'Delete',
                 style: 'destructive',
                 onPress: () => {
-                  deleteWorkout(workout.id);
+                  if (!deleteWorkout(workout.id)) {
+                    Alert.alert('Already removed', 'This workout was already deleted; the list will refresh.');
+                  }
                   navigation.goBack();
                 },
               },
