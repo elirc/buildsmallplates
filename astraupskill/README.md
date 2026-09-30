@@ -32,3 +32,8 @@ Use a notebook with five columns: user action, domain object, persistence call, 
 | record type | The shape a screen receives, distinct from the snake_case database row. | `WorkoutRecord`, `EntryRecord`, `SetRecord` in `src/db/repos.ts` |
 | identity | A client-generated id, allocated once and never reused. | `newId()` in `src/db/database.ts` |
 
+
+
+## Extended source-grounded course
+
+Continue with the [extended course](extended-course/README.md) for deeper source traces, independent exercises, and separate reviews. The extension is being delivered in installments; its navigation identifies the material currently available.
