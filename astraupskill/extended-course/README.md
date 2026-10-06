@@ -10,6 +10,8 @@ This extension develops the [starter](../README.md) into a source-grounded cours
 4. [Current-source numeric validation laboratory](03-validation-laboratory.md)
 5. [Laboratory answers and review criteria](review-02.md)
 
+> **Status (2026-10-06):** the five lessons above are the whole extension; none of the upcoming lessons listed below were written.
+
 Upcoming lessons will cover relational ownership, workout creation, clocks, program-run identity, progression rules, plate arithmetic, personal records, drafts, screen lifecycle, accessibility, migrations, backup design, fault injection, native evidence, and independent capstones. Upcoming material is not counted as completed content.
 
 The project instruction in [AGENTS.md](../../AGENTS.md) requires reading the exact [Expo 57 reference](https://docs.expo.dev/versions/v57.0.0/) before writing code. That reference was read for this course. These opening lessons require paper traces, not dependency installation or application changes. Later runnable labs will live in disposable explicit-output directories and will distinguish educational models from native SQLite execution.

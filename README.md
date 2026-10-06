@@ -10,7 +10,7 @@ One-time purchase model. No servers. No tracking. The app tells you what to lift
 - **React Navigation** — bottom tabs + native stack (full-screen workout modal)
 - **react-native-svg** — live barbell plate rendering + progress sparklines
 - **expo-haptics** — central `Haptic` service; every meaningful interaction has feedback
-- **Vitest** — 92 tests across core calculations, repository seams and workout orchestration; see the [verification record](astraupskill/VERIFICATION.md) for the captured command and limits
+- **Vitest** — 93 test cases across core calculations, repository seams and workout orchestration (the last recorded run, 2026-09-12, executed 92); see the [verification record](astraupskill/VERIFICATION.md) for the captured command and limits
 
 ## Layout
 
@@ -52,4 +52,4 @@ npm start         # Expo dev server (scan with Expo Go on iPhone)
 
 ## CRUD learning course
 
-Start with [astraupskill/README.md](astraupskill/README.md) for nine source-grounded guides, before-and-after examples, progressive exercises and worked test solutions. Exact original repository and service snapshots support comparison.
+Start with [astraupskill/README.md](astraupskill/README.md): a course on the repository's mutation contract (map, concepts, the real diff, tests, seven graded exercises, trace lab, web translation), plus an [extended course](astraupskill/extended-course/README.md) and interview preparation in [dfableandopus/](dfableandopus/README.md). Exercises 1–3 run with plain Node 22, no install.

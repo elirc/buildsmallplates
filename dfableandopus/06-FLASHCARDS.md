@@ -40,7 +40,7 @@ Cover the right column. Paths are relative to the project root.
 | Which test proves null clears a value? | `repos-mutations.test.ts:25`, asserting the bound parameters are `[null, 's1']` |
 | How is the database faked in tests? | `vi.hoisted` fakes plus `vi.mock('../database', ...)`, `repos-mutations.test.ts:3` and `:9` |
 | What is `withTransactionSync` mocked as? | A pass-through that calls its callback, so grouping is exercised but rollback is not |
-| Test count and runner | 93 cases on Vitest; `npm test` runs `vitest run` |
+| Test count and runner | 93 cases on Vitest (81 `it` + 12 `it.each` rows; last recorded run executed 92); `npm test` runs `vitest run` |
 | Why did the recorded run use one worker and a 30s timeout? | A seeded plate-math property test takes about seven seconds, past Vitest's default limit |
 | What the tests cannot prove | SQLite cascades, foreign-key enforcement, durability, native module behavior; no device or emulator run |
 | Server equivalent of a validation throw | 400 from a Zod schema before any query, `astraupskill/08-WEB-TRANSLATION.md` |

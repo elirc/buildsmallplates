@@ -1,92 +1,80 @@
-# Complete solutions and review
+# Solutions and review
 
-Before running snippets, use the explicit `runSync(sql: string, params?: unknown[])` fake from `repos-mutations.test.ts`. Reset mocks in `beforeEach`, unsubscribe listeners, and restore `Date.now` in `finally`. These practices prevent notification counts, SQL call history, or clocks leaking between cases.
+## Exercise 1
 
-Each assertion targets an original defect: mixed undefined fails if the second loop validates omitted fields; stale update/delete fails if `bump` is unconditional; the delete success case catches missing notifications; changing `Date.now` detects separate INSERT and return timestamps; and the program retry case catches a service that ignores false finish.
+`actualReps`: 0 ok, 8 ok, 8.5 → "must be non-negative whole", -1 → same message, `NaN` → "must be a finite number". `actualWeightKg`: 82.5 ok, `Infinity` → "must be a finite number", -0.5 → "must be non-negative". `rpe`: 0 ok, 10 ok, 10.5 → "must be between 0 and 10".
 
-Native integration belongs in a separate suite:
+Not covered by `setValidation.test.ts`: `NaN` reps (only `NaN` weight is tested), RPE 0 accepted, and a fractional weight that is negative. None is a bug today; each is a guard someone could break without a test noticing. Note also that RPE 0 is accepted even though RPE scales normally start around 6 — the validator is a data-integrity check, not a coaching rule.
 
-```ts
-const db = openDatabaseSync(':memory:');
-db.execSync('PRAGMA foreign_keys = ON');
-migrate(db); setDbForTesting(db);
-const w = createWorkout({programId:null, programDayId:null, sessionIndex:null,
-  dayName:null, entries:[{exerciseId:'squat',slotId:null,restSeconds:120,
-  sets:[{kind:'working',targetWeightKg:80,targetReps:5}]}]});
-expect(deleteWorkout(w.id)).toBe(true);
-expect(db.getFirstSync('SELECT COUNT(*) AS n FROM set_entries')).toEqual({n:0});
+## Exercise 2
+
+The starter fails `infinite weight` and `nan weight`. Negative infinity survives the missing guard because `-Infinity < 0` still trips the negative check. `NaN` reps would also be caught — by `Number.isInteger` — which is exactly why the lab tests `NaN` on the weight field. The fix is the original first line of the function: `if (!Number.isFinite(value)) throw …`.
+
+## Exercise 3
+
+1. `[25, 15, 1.25]` per side: 20 + 2 × 41.25 = 102.5.
+2. 61 → 60 (60 is 1 away, 62.5 is 1.5 away). 61.25 → 60: 60 and 62.5 are both 1.25 away, and ties round **down** ("never surprise-heavier", `plateMath.ts:154-157`).
+3. Without 1.25s the smallest step is 5 kg total: 61.25 → 60; 102.5 down → 100. This is why the progression engine has a "hold weight, add a rep" fallback when +2.5 kg is not loadable (`progression.test.ts:252`).
+
+## Exercise 4
+
+```tsx
+{ text: 'Remove', style: 'destructive', onPress: () => {
+    if (!deleteEntry(entry.id)) {
+      Alert.alert('Already removed', 'This exercise was already removed; the workout will re-query.');
+    }
+  } },
 ```
 
-This proves real cascade wiring; a spy proves only repository call contracts. Keep both layers and state their limits.
+Review point: the repository returns a fact; the screen owns the words. On `false` the database did not change, so there is nothing to re-query — the alert only explains why the tap did nothing. Do not call `bump` from the screen to force a refresh.
 
-Practice answer 1: the trusted mapping is the security boundary. Values such as `82.5` and `set-17` are parameters; a caller never supplies a SQL column. Practice answer 4: a false result means the row was missing or already complete, so the UI can re-read and explain that the workout is no longer editable; a thrown error means persistence failed, so the UI should keep the screen open and offer retry. Neither alert belongs in the repository. These answers complete the numbered exercises and preserve the separation between data contract and interaction policy.
-
-These solutions correspond to the staged Vitest harness. They are executable patterns, not pseudocode.
+## Exercise 5
 
 ```ts
-it('skips undefined and binds null', () => {
-  expect(updateSet('s1', { actualReps: 8, actualWeightKg: undefined })).toBe(true);
-  expect(runSync.mock.calls[0][1]).toEqual([8, 's1']);
-  vi.clearAllMocks();
-  runSync.mockReturnValue({ changes: 1, sql: '', params: [] });
-  expect(updateSet('s1', { actualWeightKg: null })).toBe(true);
-  expect(runSync.mock.calls[0][1]).toEqual([null, 's1']);
-});
-
-it('rejects invalid input before SQL', () => {
-  expect(() => updateSet('s1', { actualReps: 2.5 })).toThrow();
-  expect(() => updateSet('s1', { actualWeightKg: Number.NaN })).toThrow();
-  expect(runSync).not.toHaveBeenCalled();
-});
+const completeSet = (entry: EntryRecord, set: SetRecord) => {
+  if (!updateSet(set.id, { completedAt: Date.now() })) {
+    Alert.alert('Set not found', 'This set was removed; the workout will refresh.');
+    return;
+  }
+  Haptic.success();
+  // ...recordSetPRs and startRest unchanged...
+};
 ```
 
-These cases detect the original undefined bug and prove null remains a clear operation. For stale rows and notifications:
+Moving `Haptic.success()` below the check is a small UX improvement: success feedback only for a saved set.
+
+`uncompleteSet` and PRs: yes, it is a (minor) correctness bug — un-ticking a set leaves its PR in `pr_state`, so a mistaken tap can leave a permanent "PR". `pr_state` stores only the current best values per exercise (`ExercisePRState`), not which set produced them, so there is nothing to roll back to. Options: recompute the PR state for that exercise from `exerciseHistory` (`repos.ts:549-560`), which already filters to completed, non-warmup sets; or store PR events with their set id. Recomputing is simpler and self-healing; say what it costs (one query per un-tick).
+
+## Exercise 6
 
 ```ts
-it('returns false and does not bump for stale update/delete', () => {
-  const listener = vi.fn();
-  const stop = subscribeDb(listener);
-  runSync.mockReturnValue({ changes: 0, sql: '', params: [] });
-  expect(updateSet('missing', { actualReps: 8 })).toBe(false);
-  expect(deleteSet('missing')).toBe(false);
-  expect(listener).not.toHaveBeenCalled();
-  stop();
-});
-
-it('notifies after a successful delete', () => {
-  const listener = vi.fn();
-  const stop = subscribeDb(listener);
-  expect(deleteSet('s1')).toBe(true);
-  expect(listener).toHaveBeenCalledTimes(1);
-  stop();
-});
+export function finishWorkout(workoutId: string, note = ''): boolean {
+  const now = Date.now();
+  const db = getDb();
+  const w = db.getFirstSync<WorkoutRow>('SELECT * FROM workouts WHERE id = ?', [workoutId]);
+  if (!w || w.is_completed === 1) return false;
+  const result = db.runSync(
+    'UPDATE workouts SET is_completed = 1, finished_at = ?, duration_seconds = ?, note = ? WHERE id = ? AND is_completed = 0',
+    [now, Math.max(0, Math.round((now - w.started_at) / 1000)), note, workoutId],
+  );
+  if (result.changes === 0) return false;
+  bump();
+  return true;
+}
 ```
 
-For timestamp consistency, vary the clock and compare the INSERT value to the returned record:
+Review point: the JavaScript check is now an optimization and a source of `started_at`; the SQL predicate is the guarantee. That is the same compare-and-set idea a web service uses (`WHERE id = ? AND status = ?`). In this single-threaded app it changes nothing observable today; it removes an assumption that would break the day the write path became `async`.
 
-```ts
-it('uses one start timestamp', () => {
-  const oldNow = Date.now; let tick = 1000;
-  Date.now = () => tick++;
-  try {
-    const record = startRun({ programId: 'p', programVersion: 1, sessionIndex: 0, slots: {} });
-    const params = runSync.mock.calls[1][1];
-    expect(params?.[3]).toBe(record.startedAt);
-  } finally { Date.now = oldNow; }
-});
-```
+## Exercise 7 rubric
 
-For repeated program completion, the harness mocks `advance`, returns an active `slp` run, and uses a true result followed by false:
+A complete answer:
 
-```ts
-it('advances and saves once across retries', () => {
-  getActiveRun.mockReturnValue({ id: 'run-1', programId: 'slp', state: {}, isActive: true });
-  finishWorkout.mockReturnValueOnce(true).mockReturnValueOnce(false);
-  const w = { ...workout, programId: 'slp', programDayId: 'day-a' };
-  completeWorkout(w); completeWorkout(w);
-  expect(advance).toHaveBeenCalledTimes(1);
-  expect(saveRunState).toHaveBeenCalledTimes(1);
-});
-```
+- states the current behavior precisely: the workout row is committed as completed; `advance` ran but its result was never saved; the second Finish returns early, so that session never reaches the program state;
+- for **(a) one transaction**: needs a repository function (e.g. `finishProgramWorkout(workoutId, runId, nextState)`) because `withTransactionSync` lives on the `db` object and the service must not see SQL; the characterization test becomes "on `saveRunState` failure the workout is **not** completed and a retry advances once";
+- for **(b) applied marker**: add a `progression_applied` column (needs `SCHEMA_VERSION` 2 and a migration step in `database.ts:24-116`); Finish sets completion, then progression + marker together; a reconciler finds completed program workouts without the marker; the test asserts a second Finish (or a reconcile call) applies the progression exactly once;
+- notices that today the run is matched by **program id**, not run id (`workoutFlow.ts:96`), so either design should record which run the workout belongs to;
+- says which one they would ship and why. (a) is smaller; (b) also covers crashes between separate steps and the milestone writes.
 
-The review rule is to keep validation in repositories, navigation in screens, and progression in the service. A mock proves call ordering and contracts; only native SQLite proves cascades. An expected count is never evidence until the command actually runs.
+## Reviewing a solution
+
+Approve when: the repository still owns SQL and the screen still owns words; every new branch has a test or a typecheck-visible change; nothing claims SQLite behavior that only a mock exercised. Request changes when a test was edited to pass instead of the code, or when a screen starts calling `bump` or writing SQL.

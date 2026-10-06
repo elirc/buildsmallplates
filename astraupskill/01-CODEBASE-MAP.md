@@ -1,16 +1,50 @@
 # Codebase map
 
-The completion call graph is `ActiveWorkoutScreen.finish` -> `completeWorkout` -> `finishWorkout` -> `UPDATE workouts`; a program workout then builds a `SessionResult`, calls `advance`, saves the run, counts workouts, and records milestones. The new guard stops this graph before domain side effects when finish returns false. Open [repos.ts](../src/db/repos.ts), [database.ts](../src/db/database.ts), [workoutFlow.ts](../src/services/workoutFlow.ts), and [ActiveWorkoutScreen.tsx](../src/screens/ActiveWorkoutScreen.tsx), then compare [repos-before.ts.txt](snapshots/repos-before.ts.txt) with current code.
+## Layers
 
-The application starts in `App.tsx`, which configures navigation and the database bootstrap. `src/db/database.ts` owns the singleton `expo-sqlite` connection, enables foreign keys, creates tables, and exposes `newId`. `src/db/repos.ts` is the persistence boundary. It converts SQLite rows into domain records such as `WorkoutRecord`, `EntryRecord`, and `SetRecord`; screen code should not build SQL directly.
+| Folder | Owns | Talks to |
+|---|---|---|
+| `App.tsx` | navigation tree; on mount calls `ensureSeedData()` and reads `onboarded` (`App.tsx:68-72`) | `src/db/repos.ts` |
+| `src/screens/` | interaction policy: haptics, alerts, navigation | repos (reads via `useDbQuery`, writes directly), `src/services/workoutFlow.ts` |
+| `src/services/workoutFlow.ts` | orchestration: start a workout from a plan, record PRs, finish + progress + milestones | repos, `src/engine/progression.ts`, `src/core/oneRepMax.ts` |
+| `src/engine/` | pure progression rules: `(program, state, results, gym) → next state + events` | `src/core/plateMath.ts`, `src/core/warmup.ts` |
+| `src/core/` | pure calculations: units, plate math, 1RM/PRs, warmups, trial gate, export, set validation | nothing (most files have no imports) |
+| `src/db/database.ts` | the singleton `expo-sqlite` connection, `PRAGMA foreign_keys = ON`, schema migration, `newId()` | `expo-sqlite` |
+| `src/db/repos.ts` | every SQL statement; row ↔ record mapping; the change counter | `database.ts`, `core/setValidation.ts` |
+| `src/state/hooks.ts` | `useDbVersion` / `useDbQuery`: re-run a query when the counter moves | `repos.ts` |
 
-`src/screens/ActiveWorkoutScreen.tsx` is the primary CRUD client. It reads one workout with `getWorkout`, counts completed sets, and invokes `updateSet` for completion, weight, reps, RPE, failure, and note edits. It invokes `deleteSet`, `deleteEntry`, and `deleteWorkout` from confirmation flows. `HistoryScreen` reads completed records, while `WorkoutDetailScreen` reads a record and can delete it. `src/services/workoutFlow.ts` composes repository calls with the pure progression engine in `src/engine` and PR calculations in `src/core/oneRepMax.ts`.
+## Data model (`src/db/database.ts:24-116`)
 
-The data hierarchy is workout → exercise entry → set entry. Foreign keys use `ON DELETE CASCADE`, so deleting a workout removes its entries and sets. A mutation calls `bump`, which increments a version and notifies subscribers. `src/state/hooks.ts` turns that notification into a re-query. This is a small event loop: write, bump, query, render.
+`workouts` → `exercise_entries` (`workout_id … ON DELETE CASCADE`, line 69) → `set_entries` (`entry_id … ON DELETE CASCADE`, line 79). Other tables: `settings` (key/value), `gym_profiles`, `program_runs` (state stored as JSON), `pr_state` (JSON per exercise), `milestones`, and `custom_exercises`, which nothing in `src/` reads or writes yet. Cascades work only because `getDb()` runs `PRAGMA foreign_keys = ON` on the connection it opens (`database.ts:11`); SQLite defaults it to off.
 
-The important ownership rule is that the repository owns persistence invariants, while the screen owns interaction policy. The patch therefore checks numeric integrity at `updateSet` and reports whether SQLite changed a row. It does not add coaching rules to the database or rewrite navigation. Compare the map with the source files, then trace one path in [07-TRACE-LAB.md](07-TRACE-LAB.md).
+## The write → bump → re-query loop
 
-When exploring an unfamiliar repository, begin with a user action and walk inward. Identify the component event, the service or repository function, the SQL statement, the row mapper, and the state subscription that causes rendering. Record the data shape at each boundary. This method is more reliable than reading files alphabetically because it exposes ownership and failure points. In Small Plates, the same set id is the thread connecting a press handler, a parameter binding, a SQLite row, and the refreshed screen. That thread is the central debugging clue.
+1. A screen handler calls a repository function, e.g. `updateSet(set.id, { actualReps: reps + 1 })` (`src/screens/ActiveWorkoutScreen.tsx:365`).
+2. The repository runs one parameterized statement and, if `changes > 0`, calls `bump()` (`repos.ts:26-29`), which increments `version` and calls every listener.
+3. `useDbVersion` is a `useSyncExternalStore` subscription on that counter (`hooks.ts:8-10`); `useDbQuery` memoizes the query on `[version, ...deps]` (`hooks.ts:12-16`).
+4. The screen's `useDbQuery(() => getWorkout(id), [id])` (`ActiveWorkoutScreen.tsx:48`) re-runs, `rowToWorkout` + `loadEntries` rebuild the nested record, and React re-renders.
 
+Every bump invalidates every subscribed query, not just the ones touching the changed table. That is a deliberate simplicity trade-off; `getWorkout` issues one query per entry for its sets (`repos.ts:323-340`), so measure before optimizing.
 
-The read path matters as much as the write path. `useDbQuery` subscribes to the repository version, calls a query factory, and returns data to render. `getWorkout` maps `started_at` to `startedAt`, converts integer completion to boolean, and recursively loads entries and sets. A mutation that bumps too early or too often affects perceived UI correctness even when SQL is valid. Ask where a missing record becomes an empty screen, where a stale id is detected, and whether navigation assumes success.
+## The finish path
+
+`ActiveWorkoutScreen.finish` → `completeWorkout(workout)` (`workoutFlow.ts:89`) → `finishWorkout` (`repos.ts:521`):
+
+1. `finishWorkout` reads the row; returns `false` if it is missing or already completed; otherwise updates `is_completed`, `finished_at`, `duration_seconds`, `note`, bumps, returns `true`.
+2. On `false`, `completeWorkout` returns empty events immediately (`:90-92`).
+3. For a program workout whose program matches the active run, it projects completed non-warmup sets into a `SessionResult` (`:99-115`), calls `advance`, and saves the new run state (`:117-118`).
+4. It counts completed workouts and records any newly reached milestone (`:123-133`).
+
+Steps 1, 3 and 4 are separate writes, not one transaction. [extended-course/02-completion-gap.md](extended-course/02-completion-gap.md) is about what that means.
+
+## Where the booleans are used
+
+| Call site | Uses the result? |
+|---|---|
+| `deleteWorkout` in `ActiveWorkoutScreen.tsx:102`, `:262`, `WorkoutDetailScreen.tsx:90` | yes — "Already removed" alert |
+| `deleteSet` in `ActiveWorkoutScreen.tsx:388` | yes |
+| `deleteEntry` in `ActiveWorkoutScreen.tsx:156` | no |
+| every `updateSet` call in `ActiveWorkoutScreen.tsx` (`:65`, `:82`, `:345`, `:351`, `:356`, `:365`, `:372`, `:381`) | no |
+| `finishWorkout` in `workoutFlow.ts:90` | yes — guard |
+
+The unused results are the subject of Exercises 3 and 4.

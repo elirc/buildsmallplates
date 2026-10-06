@@ -1,50 +1,120 @@
 # Worked change: observable CRUD
 
-Start with the user story: a lifter edits an existing set in an in-progress workout. The screen owns keyboard state, haptics, and display. The repository owns which columns may change and what values are durable. Initial row `{id:'set-17', actual_reps:5, actual_weight_kg:80, completed_at:null}` plus `{actualReps:8, actualWeightKg:undefined}` selects `actual_reps`, binds `[8,'set-17']`, receives `changes:1`, bumps once, and renders eight after re-query. `{actualReps:2.5}` throws before SQL, leaves five, and notifies zero listeners. This is the before/after lesson in observable terms.
+## See the diff yourself
 
-The finish path follows the same ordering: screen confirmation calls the service; service asks the repository to finish; false returns an empty outcome; true derives completed non-warmup sets, calls pure progression, saves state, counts workouts, and records milestones. A repeated tap cannot replay advancement after the first durable completion. This remains local-only, without a remote transaction.
+```sh
+git diff --no-index astraupskill/snapshots/repos-before.ts.txt src/db/repos.ts
+git diff --no-index astraupskill/snapshots/workoutFlow-before.ts.txt src/services/workoutFlow.ts
+```
 
-Compare [repos-before.ts.txt](snapshots/repos-before.ts.txt) with [repos.ts](../src/db/repos.ts). Before, `updateSet` ran SQL and always called `bump`; after, it skips undefined Partial fields, validates finite non-negative numbers, checks `result.changes`, and returns a boolean. The real shape is:
+Everything below is taken from that output.
+
+## `updateSet`: before
 
 ```ts
-const mapping: Record<string, string> = {
-  actualWeightKg: 'actual_weight_kg', actualReps: 'actual_reps', rpe: 'rpe',
-  isFailure: 'is_failure', completedAt: 'completed_at', note: 'note', kind: 'kind',
-};
-for (const [k, col] of Object.entries(mapping)) {
-  if (k in fields) {
+): void {
+  // ...mapping...
+  for (const [k, col] of Object.entries(mapping)) {
+    if (k in fields) {
+      cols.push(`${col} = ?`);
+      const v = (fields as Record<string, unknown>)[k];
+      vals.push(typeof v === 'boolean' ? (v ? 1 : 0) : (v as string | number | null));
+    }
+  }
+  if (cols.length === 0) return;
+  vals.push(setId);
+  getDb().runSync(`UPDATE set_entries SET ${cols.join(', ')} WHERE id = ?`, vals);
+  bump();
+}
+```
+
+Three problems: `{ actualWeightKg: undefined }` is "in" the object, so it bound `undefined` into the statement; no value was validated; and `bump()` ran even when no row matched.
+
+## `updateSet`: after (`src/db/repos.ts:433-468`)
+
+```ts
+): boolean {
+  // ...mapping...
+  // One pass over the mapping: validate as we bind, so the validated fields and the bound
+  // columns are the same list by construction and cannot drift apart.
+  const nonNumeric = new Set(['note', 'kind', 'isFailure', 'completedAt']);
+  for (const [k, col] of Object.entries(mapping)) {
+    if (!(k in fields)) continue;
     const v = (fields as Record<string, unknown>)[k];
     if (v === undefined) continue;
+    if (v !== null && !nonNumeric.has(k)) {
+      if (typeof v !== 'number') throw new Error(`${k} must be a number`);
+      assertValidSetNumber(k as SetNumericField, v);
+    }
     cols.push(`${col} = ?`);
     vals.push(typeof v === 'boolean' ? (v ? 1 : 0) : (v as string | number | null));
   }
+  if (cols.length === 0) return false;
+  vals.push(setId);
+  const result = getDb().runSync(`UPDATE set_entries SET ${cols.join(', ')} WHERE id = ?`, vals);
+  if (result.changes === 0) return false;
+  bump();
+  return true;
 }
-if (cols.length === 0) return false;
-for (const [key, value] of Object.entries(fields)) {
-  if (value === undefined) continue;
-  if (value === null || key === 'note' || key === 'kind' || key === 'isFailure' || key === 'completedAt') continue;
-  if (typeof value !== 'number') throw new Error(`${key} must be a number`);
-  assertValidSetNumber(key as SetNumericField, value);
-}
-vals.push(setId);
-const result = getDb().runSync(`UPDATE set_entries SET ${cols.join(', ')} WHERE id = ?`, vals);
+```
+
+Walk the worked example. Row `{ id: 'set-17', actual_reps: 5, actual_weight_kg: 80 }`:
+
+| Patch | Bound values | `changes` | Returns | Bumps |
+|---|---|---|---|---|
+| `{ actualReps: 8, actualWeightKg: undefined }` | `[8, 'set-17']` | 1 | `true` | 1 |
+| `{ actualWeightKg: null }` | `[null, 'set-17']` | 1 | `true` | 1 |
+| `{ actualReps: 2.5 }` | — (throws before SQL) | — | throws | 0 |
+| `{ actualReps: 8 }` on `'missing'` | `[8, 'missing']` | 0 | `false` | 0 |
+
+Why one loop and not two: an earlier draft of this fix validated in a second loop over the **caller's** object. That meant an unknown key such as `nickname: 'heavy day'` was never bound but was still validated, throwing "must be a number" for a column that would never be written. Iterating the mapping once makes "validated" and "bound" the same list by construction. `repos-mutations.test.ts:83-91` is the regression test.
+
+## Deletes
+
+`deleteSet`, `deleteEntry`, `deleteWorkout` changed from `void` to the same pattern:
+
+```ts
+const result = getDb().runSync('DELETE FROM set_entries WHERE id = ?', [setId]);
 if (result.changes === 0) return false;
 bump();
 return true;
 ```
 
-The two loops have different jobs. The first constructs SQL from a developer allow-list and omits undefined. The second enforces runtime numeric policy. For `{actualReps: 8, actualWeightKg: undefined}`, SQL receives `[8, 'set-17']`. For `{actualWeightKg: null}`, SQL receives `[null, 'set-17']`, intentionally clearing an optional field. For fractional reps, SQL is never called. For a stale id, SQLite reports zero and subscribers are not notified.
+The cascade to entries and sets is the schema's job (`database.ts:69`, `:79`); the repository deletes only the parent row.
 
-Notice the exclusions: `note`, `kind`, `isFailure`, and `completedAt` are valid non-numeric fields, so they bypass numeric validation. Boolean `isFailure` is converted to SQLite’s integer representation. Undefined is omitted; null is passed through. This is why an abbreviated teaching snippet can be dangerous: it may accidentally suggest that every field is numeric or that every Partial key should be written.
+## `finishWorkout` and `completeWorkout`
 
-Deletion follows the same result contract. The schema already has `ON DELETE CASCADE` from workout to entries to sets. The repository only needs a parameterized parent delete and `changes` check; a native integration test must still verify child counts. The exact original service snapshot is [workoutFlow-before.ts.txt](snapshots/workoutFlow-before.ts.txt). Current completion starts with:
-
-```ts
-if (!finishWorkout(workout.id, note)) {
-  return { progressionEvents: [], milestones: [] };
-}
+```diff
+-export function finishWorkout(workoutId: string, note = ''): void {
++export function finishWorkout(workoutId: string, note = ''): boolean {
+ ...
+-  if (!w) return;
++  if (!w || w.is_completed === 1) return false;
 ```
 
-This precondition prevents a missing or already completed workout from reaching `advance`, `saveRunState`, or milestones. `startRun` captures one timestamp for both INSERT and returned record. Each change is narrow, observable, and testable.
+```diff
+-  finishWorkout(workout.id, note);
++  if (!finishWorkout(workout.id, note)) {
++    return { progressionEvents: [], milestones: [] };
++  }
+```
 
-`completedAt` is a numeric timestamp. It is exempt from the set-number validation policy; it is not a nonnumeric field. The other exemptions preserve the existing text, enum and boolean contracts.
+Before, a second Finish re-ran `advance` and `saveRunState`, applying the same session to the program twice (e.g. +2.5 kg twice). The guard sits before every downstream side effect.
+
+## `startRun`
+
+```diff
++  const startedAt = Date.now();
+   ...
+-      [id, state.programId, state.programVersion, Date.now(), JSON.stringify(state)],
++      [id, state.programId, state.programVersion, startedAt, JSON.stringify(state)],
+   ...
+-    startedAt: Date.now(),
++    startedAt,
+```
+
+Two clock reads could differ by a millisecond, so the returned record disagreed with the stored row. `repos-mutations.test.ts:70-82` drives `Date.now` forward on every call to prove one read is used.
+
+## What the change deliberately did not do
+
+It did not make the screens use `updateSet`'s result, did not make `deleteEntry`'s call site use its result, did not wrap the finish path in a transaction, and did not touch progression rules. Exercises 3–6 pick these up.

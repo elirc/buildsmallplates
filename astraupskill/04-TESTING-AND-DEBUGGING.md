@@ -1,30 +1,56 @@
 # Testing and debugging
 
-The tests form three layers: pure validation cases, repository seam checks for SQL parameters and zero-row notifications, and service mocks for the false-finish guard. A spy or fake proves repository contracts but cannot prove native SQLite `PRAGMA foreign_keys` or cascade behavior; an integration test must create, update, delete, and count real rows.Typecheck had a separate mock-typing failure that was corrected afterward, so its final result must be captured independently.
+## Test inventory
 
-To debug a red test, first identify the layer. A pure validator failure means the policy or table is wrong. A repository test failure with correct helper results suggests mapping, parameter order, or `changes` handling. A service test failure suggests orchestration ignored a repository result or called a side effect too early. A cascade failure points to connection configuration (`PRAGMA foreign_keys`) or schema setup. This localization is faster than adding logs everywhere.
+`npm test` runs `vitest run` over 10 files. Counted from the source: 81 `it(...)` cases plus two `it.each` tables with 6 rows each = **93 cases**. (The last recorded run, on 2026-09-12, executed 92; one case appears to have been added afterwards — see [VERIFICATION.md](VERIFICATION.md).)
 
-A useful manual check is a before/after state ledger. Start with one set `{actualReps: 5, actualWeightKg: 80, completedAt: null}`. Apply `{actualReps: 8, actualWeightKg: undefined}` and expect `{8, 80, null}`. Apply `{actualWeightKg: null}` and expect `{8, null, null}`. Attempt `{actualReps: 2.5}` and expect the original row. Delete the id and expect one deletion and no row. Repeating deletion should return false. These examples can become fixtures for a real SQLite test once the Expo runtime is installed.
+| File | Cases | Layer |
+|---|---|---|
+| `src/engine/__tests__/progression.test.ts` | 20 | pure engine, including a 60-session plate-achievability property |
+| `src/core/__tests__/plateMath.test.ts` | 16 | pure, including seeded random-target properties |
+| `src/core/__tests__/setValidation.test.ts` | 12 (two `it.each` tables) | pure validator |
+| `src/content/__tests__/content.test.ts` | 9 | bundled program/exercise data integrity |
+| `src/core/__tests__/oneRepMax.test.ts` | 9 | pure |
+| `src/db/__tests__/repos-mutations.test.ts` | 8 | repository with a mocked `getDb()` |
+| `src/core/__tests__/trial-export.test.ts` | 6 | pure |
+| `src/core/__tests__/units.test.ts` | 5 | pure |
+| `src/core/__tests__/warmup.test.ts` | 5 | pure |
+| `src/services/__tests__/workoutFlow.test.ts` | 3 | service with mocked repos and mocked `advance` |
 
-The verified run used a locked `npm ci` of 544 packages; see VERIFICATION.md. Do not confuse a test runner starting with tests passing. The earlier shared dependency attempt reached Vitest but failed transform because the Expo base config was missing; that produced zero collected tests. Root’s successful locked install is the prerequisite for authoritative results. The evidence file should contain only the command output observed after that install.
+No test renders a screen or opens a real SQLite database.
 
-The project exposes `npm test` for the existing Vitest suite and `npm run typecheck` for TypeScript. The pure tests cover units, plate math, one-rep-max calculations, progression, content, trial logic, and exports. They do not import React Native. That boundary is valuable: a deterministic test can prove validation rules without a device, while an integration test with an in-memory SQLite database would prove SQL behavior.
+## The two seams
 
-For this change, add repository tests through the existing `setDbForTesting` seam and a SQLite test database when the Expo runtime is available. Arrange a workout with one set, call `updateSet` with a valid patch, and assert that `getWorkout` contains the new value. Then call it with `NaN`, infinity, negative weight, negative reps, fractional reps, and RPE above 10; assert that it throws and the stored row remains unchanged. Delete an existing id and a missing id; assert `true` then `false`. Finish once and finish again; assert the second call is false and the original completion timestamp remains.
+**Repository seam** — `repos-mutations.test.ts:3-9` hoists a fake `db` whose `runSync` records `(sql, params)` and returns `{ changes: 1 }` by default, then `vi.mock('../database', …)` swaps it in. Tests set `runSync.mockReturnValue({ changes: 0, … })` to simulate a stale id and assert on `runSync.mock.calls[0][1]` — the exact bound values.
 
-When a check fails, separate environment failures from product failures. “vitest is not recognized” means dependencies are absent, not that a test failed. A type error about `changes` indicates a package type mismatch and should be resolved from the installed Expo SQLite declaration. A failing assertion after a valid update points to row mapping or query selection. Log ids and affected counts, never whole user records by default.
+**Service seam** — `workoutFlow.test.ts:3-23` mocks the whole repos module and `advance`, then counts calls. It proves orchestration (what is called, how often, in which branch), not progression math — the engine tests do that.
 
-Do not edit source while tests are running. Run the focused test first, then the full suite, then typecheck. If npm installation cannot finish, record the command and limitation honestly; do not convert an unavailable check into invented evidence. The prepared check file records the bounded command and environment limitation for review. Practice the diagnosis in [07-TRACE-LAB.md](07-TRACE-LAB.md).
+What neither seam can prove: that SQLite cascades with `PRAGMA foreign_keys = ON`, that the schema migration runs, or that a screen shows the right alert. `database.ts` also exports `setDbForTesting` (`:18-20`) for a future real-database suite.
 
+## Running without a full install
 
-The most valuable regression is often negative: stale updates assert `false` and no listener call; invalid values assert zero database calls; repeated completion asserts `advance` and `saveRunState` each run once. These assertions protect boundaries that a happy-path test cannot see.
+The pure modules with no imports — `setValidation.ts`, `plateMath.ts`, `oneRepMax.ts`, `units.ts`, `trial.ts`, `exportData.ts` — load directly in Node 22 with type stripping:
 
-## The commands that produce this evidence
-
-There are exactly two checks in this project, both declared in `package.json`; neither starts a device or the Expo runtime, which is why the repository-level tests above are still described as proposed.
-
-```bash
-npm test        # vitest run
-npm run typecheck  # tsc --noEmit
+```sh
+node --experimental-strip-types --no-warnings -e "import('./src/core/setValidation.ts').then(m => { for (const v of [8, 8.5, NaN]) { try { m.assertValidSetNumber('actualReps', v); console.log(v, 'ok'); } catch (e) { console.log(v, e.message); } } })"
 ```
 
+prints `8 ok`, `8.5 actualReps must be non-negative whole`, `NaN actualReps must be a finite number`. Anything that imports another module (`warmup.ts`, `repos.ts`, the engine) needs Vitest, because the imports are extensionless and include type-only names.
+
+The [extended-course validation lab](extended-course/03-validation-laboratory.md) builds on the same idea with a generated broken copy of the validator.
+
+## Debugging by layer
+
+| Red test in… | First suspect |
+|---|---|
+| `setValidation.test.ts` | the policy in `setValidation.ts:4-10` |
+| `repos-mutations.test.ts` with correct validator | mapping, bound-value order, or the `changes` branch in `updateSet` |
+| `workoutFlow.test.ts` | a side effect moved above the `finishWorkout` guard |
+| `content.test.ts` | a program slot referencing a renamed exercise id |
+| `plateMath` / `progression` property test timing out | the seeded property tests are slow; the recorded run used `--maxWorkers=1 --testTimeout=30000` |
+
+Two practical notes from the recorded runs: "vitest is not recognized" means dependencies are not installed, not that a test failed; and a test that subscribes with `subscribeDb` must call the returned unsubscribe, or its listener counts calls from later tests.
+
+## A manual ledger for a real database
+
+When a real SQLite test exists, these are the fixtures: start with one set `{ actualReps: 5, actualWeightKg: 80, completedAt: null }`; apply `{ actualReps: 8, actualWeightKg: undefined }` → `{8, 80, null}`; apply `{ actualWeightKg: null }` → `{8, null, null}`; attempt `{ actualReps: 2.5 }` → unchanged; delete the parent workout → zero `set_entries` rows; delete again → `false`.

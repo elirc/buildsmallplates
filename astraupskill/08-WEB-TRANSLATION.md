@@ -1,45 +1,48 @@
-# 08. The same change as a web handler
+# 08. The same contract as a web handler
 
 [Course index](README.md)
 
-`updateSet` returns `true` when one row changed and `false` when none did; validation throws before SQL; a completed workout refuses edits. On an Express + Prisma server the same contract is a `PATCH /sets/:id` with four status codes.
+Small Plates has no server. This chapter is a bridge for learners heading to CRUD web work: it restates the repository's contract as HTTP. The code below is **illustrative** — it is not in this repo and was not run — but its validation mirrors `src/core/setValidation.ts` exactly.
+
+| App (`src/db/repos.ts`) | HTTP equivalent |
+|---|---|
+| `assertValidSetNumber` throws before SQL | `400`, no query |
+| `changes === 1` → `true`, listeners notified | `200` with the stored row; the client re-renders from the response |
+| `changes === 0` → `false`, no notification | `404`; the client says "already removed" and refetches |
+| (not in the app) edits to a completed workout | `409`, enforced in the `WHERE` clause so the check and the write are one statement |
 
 ```ts
-import { Router } from 'express';
-import { z } from 'zod';
-import { Prisma, PrismaClient } from '@prisma/client';
-
-const prisma = new PrismaClient();
+// Express + Zod + Prisma sketch
 const patchSet = z.object({
-  actualWeightKg: z.number().min(0).max(1000).nullable().optional(),
-  actualReps: z.number().int().min(0).max(1000).nullable().optional(),
-  rpe: z.number().min(1).max(10).nullable().optional(),
+  actualWeightKg: z.number().finite().min(0).nullable().optional(),
+  actualReps: z.number().int().min(0).nullable().optional(),
+  rpe: z.number().finite().min(0).max(10).nullable().optional(),
   isFailure: z.boolean().optional(),
   completedAt: z.number().int().nullable().optional(),
-  note: z.string().max(500).nullable().optional(),
-}).strict().refine((v) => Object.values(v).some((x) => x !== undefined), { message: 'At least one field is required.' });
+  note: z.string().optional(),
+}).strict();
 
-export const sets = Router();
 sets.patch('/sets/:id', async (req, res) => {
   const parsed = patchSet.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0].message });      // assertValidSetNumber, as a schema
-  const set = await prisma.setEntry.findUnique({ where: { id: req.params.id }, select: { workout: { select: { finishedAt: true } } } });
-  if (set?.workout.finishedAt) return res.status(409).json({ error: 'This workout is completed; sets are read-only.' });
-  const result = await prisma.setEntry.updateMany({ where: { id: req.params.id, workout: { finishedAt: null } }, data: parsed.data });
-  if (result.count === 0) return res.status(404).json({ error: 'Set not found (it may have been removed).' });   // changes === 0 -> false -> 404
-  res.status(200).json(await prisma.setEntry.findUniqueOrThrow({ where: { id: req.params.id } }));               // changes === 1 -> true -> 200
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues });
+  const result = await prisma.setEntry.updateMany({
+    where: { id: req.params.id, entry: { workout: { isCompleted: false } } },
+    data: parsed.data,
+  });
+  if (result.count === 1) return res.json(await prisma.setEntry.findUnique({ where: { id: req.params.id } }));
+  const exists = await prisma.setEntry.findUnique({ where: { id: req.params.id }, select: { id: true } });
+  return res.status(exists ? 409 : 404).end();
 });
 ```
 
-| app (`repos.ts`) | server |
-|---|---|
-| throws before SQL on an invalid number | 400 from the Zod schema, no query |
-| `changes === 1` returns `true`, listeners notified | 200 with the row; the client re-renders from the response |
-| `changes === 0` returns `false`, no notification | 404; the client shows "already removed" and re-queries (exactly what the screens do after the fix pass) |
-| the completed-workout guard | 409, and the `finishedAt: null` predicate inside `updateMany` so the check and the write are one statement |
+Notes for review:
 
-The `updateMany` with the workout predicate is the server's version of "the repository decides, the screen reacts": the UI cannot skip it, and two clients racing to edit a set on a workout being completed get one 200 and one 409, never a stale write.
+- `.strict()` rejects unknown keys with a 400. The app instead **ignores** keys outside its mapping (`repos-mutations.test.ts:83-91`). Both are defensible; pick one deliberately.
+- `updateMany` returns a count, the HTTP analogue of `changes`. `update` would throw on no match instead.
+- The app allows editing sets of a completed workout; the `409` row is a policy you would be adding, not translating.
 
 ## Exercise
 
-Write the four supertest cases (400, 404, 409, 200) and then the `DELETE /sets/:id` that mirrors `deleteSet`'s boolean as 204/404.
+Write four supertest cases for this handler (400 for `{ actualReps: 2.5 }`, 404 for an unknown id, 409 for a set in a completed workout, 200 for a valid patch), then a `DELETE /sets/:id` that mirrors `deleteSet`: 204 when `count === 1`, 404 when `0`.
+
+**Check.** This is outside the repo, so the check is your own test run: all five cases pass, and the 400 case asserts that no database call was made.

@@ -1,39 +1,51 @@
 # Small Plates CRUD reliability course
 
-This course turns one realistic maintenance change into a junior-to-mid level study path. Small Plates is an Expo SDK 57 React Native app. It stores workouts, exercise entries, and sets in a local SQLite database through synchronous repository functions in `src/db/repos.ts`. The UI reads records with `useDbQuery`, then calls repository mutations when a lifter edits a set, removes a set, discards a workout, or finishes a workout.
+Small Plates is an Expo SDK 57 React Native app that stores workouts, exercise entries, and sets in one on-device SQLite database through synchronous repository functions in `src/db/repos.ts`. Screens read through `useDbQuery` (`src/state/hooks.ts`) and write by calling repository functions directly.
 
-The worked change is deliberately narrow. The repository now rejects non-finite numeric set values, negative weights or repetitions, and non-whole repetitions. It returns a boolean from update and delete operations so callers can distinguish “a row changed” from “the id was missing”. It only bumps the database version after a real change, and finishing an already completed workout is a no-op. `startRun` also uses one captured timestamp for the inserted row and returned record.
+This course follows one bounded maintenance change through that stack. After the change:
 
-Read the files in order. The map explains where data crosses boundaries. Concepts explains SQL parameters, transactions, affected-row counts, validation ownership, and notification state. The worked change walks through the patch. Testing describes meaningful checks and debugging tactics. Practice contains exercises; solutions show one defensible answer and review questions. Trace Lab asks you to follow a tap from `ActiveWorkoutScreen` to SQLite and back.
+- `updateSet` validates numeric fields (`assertValidSetNumber`, `src/core/setValidation.ts`) in the same pass that picks columns, skips `undefined`, binds `null` as a deliberate clear, and returns `false` without notifying when SQLite reports zero changed rows (`src/db/repos.ts:433-468`).
+- `deleteSet`, `deleteEntry`, and `deleteWorkout` return the same boolean (`:484`, `:514`, `:534`).
+- `finishWorkout` returns `false` for a missing or already completed workout (`:521-532`), and `completeWorkout` stops there instead of advancing the program again (`src/services/workoutFlow.ts:90-92`).
+- `startRun` uses one captured timestamp for the inserted row and the returned record (`:193`).
 
-This is a local-first design. There is no server, account, synchronization protocol, or claim that the app can recover a damaged database. A repository boolean is useful evidence for a UI, but a production product would still need visible error handling and perhaps retries. The course uses the existing architecture so a learner can compare the staged code with the preserved baseline. Start at [01-CODEBASE-MAP.md](01-CODEBASE-MAP.md).
+The exact pre-change files are kept as text snapshots: [repos-before.ts.txt](snapshots/repos-before.ts.txt) and [workoutFlow-before.ts.txt](snapshots/workoutFlow-before.ts.txt).
 
-The course is also a review artifact. Every claim should be traceable to a source path, test assertion, or the Expo SDK 57 reference. When a command was unavailable, the verification guide says so. The snapshot directory preserves the old behavior that matters to the lesson while the immutable baseline preserves every original file hash. Learning outcomes are practical: identify a CRUD boundary, explain bound SQL values, choose a transaction boundary, add runtime validation, interpret affected-row counts, write seam tests, and review a service that ignores a repository result. You should also state what the patch does not prove: local SQLite provides no remote conflict resolution, backup, or multi-device consistency.
+## Route
 
+| File | You will |
+|---|---|
+| [01-CODEBASE-MAP](01-CODEBASE-MAP.md) | follow a tap from a screen to SQLite and back |
+| [02-CONCEPTS](02-CONCEPTS.md) | learn the mutation contract: acceptance, SQL, row state, notification |
+| [03-WORKED-CHANGE](03-WORKED-CHANGE.md) | read the real diff against the snapshots |
+| [04-TESTING-AND-DEBUGGING](04-TESTING-AND-DEBUGGING.md) | see what the 93 test cases cover and what mocks cannot prove |
+| [05-PRACTICE](05-PRACTICE.md) | 7 exercises, easy → hard, each with a Check |
+| [06-SOLUTIONS-AND-REVIEW](06-SOLUTIONS-AND-REVIEW.md) | answers and a review rubric |
+| [07-TRACE-LAB](07-TRACE-LAB.md) | fill in tap-to-row traces |
+| [08-WEB-TRANSLATION](08-WEB-TRANSLATION.md) | map the same contract onto an HTTP handler |
+| [VERIFICATION](VERIFICATION.md) | what was executed, when, and the limits |
+| [extended-course/](extended-course/README.md) | deeper chapters on patch ownership, the completion gap, and a runnable validation lab |
 
-Use a notebook with five columns: user action, domain object, persistence call, observable result, and limitation. For “tap plus one rep”, write SetRecord, updateSet, `{changes:1}`, refreshed row, and “no remote sync”. For “discard empty workout”, write WorkoutRecord, deleteWorkout, cascade, history card removed, and “no undo”. This practice makes a junior explanation concrete enough for a mid-level review. The files repeat the same scenario at increasing depth: map first, concepts second, code third, tests fourth, exercises fifth, trace last.
+The sibling folder [`dfableandopus/`](../dfableandopus/README.md) turns the same change into interview preparation.
 
-## Prerequisites and glossary
+**Prerequisites:** TypeScript, React function components and hooks, a SQL `UPDATE ... WHERE id = ?`, and reading a Vitest assertion.
 
-**Prerequisites:** TypeScript, React function components and hooks, an `UPDATE ... WHERE id = ?` statement, and reading a test assertion. The browser CRUD course in `04 JavaScript Training/react` is a natural predecessor if you have not yet followed one save from draft to stored record.
+## Glossary
 
-| Term | Meaning here | Where in this project |
+| Term | Meaning here | Where |
 |---|---|---|
-| repository function | A plain synchronous function that owns one SQL statement; screens never write SQL. | `src/db/repos.ts` (`updateSet`, `deleteSet`, `finishWorkout`) |
-| bound parameter | Values travel as `?` placeholders, not string concatenation. | `UPDATE set_entries SET ${cols.join(', ')} WHERE id = ?` in `updateSet`, `src/db/repos.ts` |
-| affected-row count | The `changes` field that separates "a row changed" from "that id was missing". | `result.changes === 0` in `updateSet`, `src/db/repos.ts` |
-| version counter / bump | An in-process counter raised only after a real change, so views re-query. | `bump()` and `dbVersion()` in `src/db/repos.ts` |
-| subscribed read | The hook that re-runs a query when that counter moves. | `useDbQuery` in `src/state/hooks.ts` |
-| transaction | A group of statements applied together or not at all. | `database.withTransactionSync(...)` in `migrate`, `src/db/database.ts` |
-| schema version | The stored number that decides which migration steps still need to run. | `PRAGMA user_version` in `migrate`, `src/db/database.ts` |
-| cascade delete | Child rows removed by the database when their parent row goes. | `ON DELETE CASCADE` on `set_entries` and `exercise_entries` in `src/db/database.ts` |
-| boundary validation | Rejecting non-finite, negative or fractional set numbers before any write. | `assertValidSetNumber` in `src/core/setValidation.ts` |
-| no-op | An accepted call that changes nothing, such as finishing an already finished workout. | `finishWorkout` in `src/db/repos.ts` |
-| record type | The shape a screen receives, distinct from the snake_case database row. | `WorkoutRecord`, `EntryRecord`, `SetRecord` in `src/db/repos.ts` |
-| identity | A client-generated id, allocated once and never reused. | `newId()` in `src/db/database.ts` |
+| repository function | a synchronous function that owns its SQL; screens never write SQL | `src/db/repos.ts` |
+| bound parameter | values travel as `?` placeholders, never string concatenation | `UPDATE set_entries SET ${cols.join(', ')} WHERE id = ?` (`repos.ts:464`) |
+| column allow-list | the fixed `mapping` that decides which columns a patch may touch | `repos.ts:439-447` |
+| affected-row count | SQLite's `changes`, separating "a row changed" from "no such id" | `repos.ts:465` |
+| version counter / bump | an in-memory counter raised after a real change so subscribed reads re-run | `bump()` `repos.ts:26-29` |
+| subscribed read | a hook that re-runs its query when the counter moves | `useDbQuery`, `src/state/hooks.ts:12-16` |
+| transaction | statements applied together or not at all | `withTransactionSync` in `createWorkout`, `startRun`, `setActiveGym`, `addEntryToWorkout`, `migrate` |
+| schema version | the stored number that decides whether migration runs | `PRAGMA user_version`, `src/db/database.ts:25-27` |
+| cascade delete | child rows removed by SQLite when their parent goes | `ON DELETE CASCADE`, `database.ts:69` and `:79` |
+| boundary validation | rejecting non-finite, negative, fractional-rep, or RPE > 10 values before any write | `src/core/setValidation.ts:4-10` |
+| no-op | an accepted call that changes nothing, such as finishing a finished workout | `finishWorkout` |
 
+## Scope
 
-
-## Extended source-grounded course
-
-Continue with the [extended course](extended-course/README.md) for deeper source traces, independent exercises, and separate reviews. The extension is being delivered in installments; its navigation identifies the material currently available.
+Local-only by design: no server, account, sync, or backup. The repository tests replace `getDb()` with a mock, so they prove the JavaScript contract, not SQLite's cascades or durability; nothing in this course has been run on a device or emulator.

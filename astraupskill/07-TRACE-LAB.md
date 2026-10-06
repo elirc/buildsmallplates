@@ -1,58 +1,58 @@
 # Trace lab: from tap to stored row
 
-Sample trace: tap `set-17`; handler sends `{completedAt: 1710000000000}`; repository binds `[1710000000000, 'set-17']`; SQLite reports `changes: 1`; repository returns true; version increments; `getWorkout` maps the timestamp; render increments completed count. A missing id ends false with no bump. Infinity ends validation exception with no SQL. Deleting `workout-4` should remove entries and sets through cascade, which a child-count assertion verifies.
+Fill in each table from the source before checking the answer column. All line numbers are in `src/screens/ActiveWorkoutScreen.tsx` unless another file is named.
 
-Start in `ActiveWorkoutScreen.completeSet`. A lifter taps a set row, and the handler calls `updateSet(set.id, { completedAt: Date.now() })`. The repository builds a fixed SQL column list, validates the patch, binds the timestamp as a parameter, and executes `UPDATE set_entries SET completed_at = ? WHERE id = ?`. SQLite reports `changes`. If it is zero, the function returns false and the subscriber version does not change. If it is positive, `bump` increments the version and listeners fire.
+## Lab A — tick a set
 
-The `useDbQuery` hook observes that version. It re-runs `getWorkout(route.params.workoutId)`. `getWorkout` selects the workout, `rowToWorkout` converts scalar columns, and `loadEntries` selects its entries and sets. The updated `completed_at` becomes a non-null `completedAt`, so the screen’s completed count and current-set selection change on render. This is the complete read-after-write loop.
+The lifter taps the check on set `set-17`.
 
-Now trace an invalid edit. The weight keyboard calls `updateSet` with a number. If the number is negative or non-finite, validation throws before `runSync`; no row is written and no notification fires. A screen-level error boundary or handler would need to present recovery. The repository deliberately does not decide copy, haptics, or navigation.
+| Step | Where | Value |
+|---|---|---|
+| handler | `completeSet`, `:63` | `updateSet('set-17', { completedAt: 1710000000000 })` |
+| columns collected | `repos.ts:451-461` | `['completed_at = ?']` (timestamp skips numeric validation) |
+| SQL | `repos.ts:464` | `UPDATE set_entries SET completed_at = ? WHERE id = ?` with `[1710000000000, 'set-17']` |
+| SQLite answer | | `{ changes: 1 }` |
+| repository | `repos.ts:465-467` | `bump()`, returns `true` |
+| re-render | `hooks.ts:12-16` → `getWorkout` | `completedAt` non-null; completed count +1; `currentSetId` moves to the next unfinished set (`:59-61`) |
+| side effects | `:66-78` | for a non-warmup set, `recordSetPRs` → `savePRState` (another bump); rest timer starts |
 
-Trace deletion next. `deleteWorkout` executes one parameterized delete. SQLite cascades entries and sets according to `database.ts`. A positive affected count bumps the version; a stale id returns false. `HistoryScreen` re-queries and removes the card. Finally, trace `startRun`: one `startedAt` value enters SQLite and the returned record, preventing a boundary mismatch. Write down each boundary, input, output, and failure mode. That habit turns a UI symptom into a narrow hypothesis.
+Now change one thing: another screen deleted the set first. Fill in the same rows. (`changes: 0`, returns `false`, no bump — but `recordSetPRs` and `startRest` still run. That is Exercise 5.)
 
-Sample outputs make the trace testable: an existing `set-17` completion should produce `{changes: 1}`, repository `true`, version `+1`, and a read with the supplied timestamp. A missing id should produce `{changes: 0}`, repository `false`, and no version change. Infinity should produce a validation exception and no SQL call. For a workout delete, assert the parent result and child counts after the cascade; a parent-only assertion cannot detect a misconfigured foreign-key pragma.
+## Lab B — an invalid edit
 
+The rep keyboard somehow produces `8.5`.
 
-Repeat the trace for program completion: screen → service finish → SessionResult → active run → advance → save state → milestones. A second tap ends at repository false, so downstream calls must have count zero. The test call counts are the executable form of this causal trace.
+| Step | Value |
+|---|---|
+| `updateSet('set-17', { actualReps: 8.5 })` | loop reaches `actualReps` |
+| `assertValidSetNumber('actualReps', 8.5)` | throws `actualReps must be non-negative whole` |
+| SQL calls | 0 |
+| bumps | 0 |
+| what the user sees | nothing handles the throw in the screen; in development a red error screen. The repository deliberately does not choose copy or haptics. |
 
-## The write at the end of the trace
+## Lab C — delete a workout
 
-This is the repository function the tap reaches, from `src/db/repos.ts:433-467`. The single pass over `mapping` is what keeps the validated fields and the bound columns the same list, and `result.changes === 0` is the missing-id branch that returns `false` without bumping the version.
+`deleteWorkout('workout-4')` from `WorkoutDetailScreen.tsx:90`.
 
-```ts
-export function updateSet(
-  setId: string,
-  fields: Partial<Pick<SetRecord, 'actualWeightKg' | 'actualReps' | 'rpe' | 'isFailure' | 'completedAt' | 'note' | 'kind'>>,
-): boolean {
-  const cols: string[] = [];
-  const vals: (string | number | null)[] = [];
-  const mapping: Record<string, string> = {
-    actualWeightKg: 'actual_weight_kg',
-    actualReps: 'actual_reps',
-    rpe: 'rpe',
-    isFailure: 'is_failure',
-    completedAt: 'completed_at',
-    note: 'note',
-    kind: 'kind',
-  };
-  const nonNumeric = new Set(['note', 'kind', 'isFailure', 'completedAt']);
-  for (const [k, col] of Object.entries(mapping)) {
-    if (!(k in fields)) continue;
-    const v = (fields as Record<string, unknown>)[k];
-    if (v === undefined) continue;
-    if (v !== null && !nonNumeric.has(k)) {
-      if (typeof v !== 'number') throw new Error(`${k} must be a number`);
-      assertValidSetNumber(k as SetNumericField, v);
-    }
-    cols.push(`${col} = ?`);
-    vals.push(typeof v === 'boolean' ? (v ? 1 : 0) : (v as string | number | null));
-  }
-  if (cols.length === 0) return false;
-  vals.push(setId);
-  const result = getDb().runSync(`UPDATE set_entries SET ${cols.join(', ')} WHERE id = ?`, vals);
-  if (result.changes === 0) return false;
-  bump();
-  return true;
-}
-```
+| Step | Value |
+|---|---|
+| SQL | `DELETE FROM workouts WHERE id = ?` with `['workout-4']` (`repos.ts:535`) |
+| cascade | its `exercise_entries` rows go (`database.ts:69`), and their `set_entries` rows go (`database.ts:79`) — **only** because `PRAGMA foreign_keys = ON` ran at connection open (`database.ts:11`) |
+| repository | `changes: 1` → bump → `true` |
+| history | `HistoryScreen`'s `useDbQuery(() => listCompletedWorkouts())` re-runs; the card disappears |
+| second delete | `changes: 0` → `false` → "Already removed" alert (`WorkoutDetailScreen.tsx:91`) |
 
+Question: which part of this trace is verified by the existing tests, and which only by reading? (Only the repository's return value and bump behavior for `deleteSet` are tested, against a mock; the cascade is not tested at all.)
+
+## Lab D — finish a program workout twice
+
+| Step | First tap | Second tap |
+|---|---|---|
+| `finishWorkout` (`repos.ts:521`) | row incomplete → UPDATE → bump → `true` | row completed → `false` |
+| guard (`workoutFlow.ts:90`) | continue | return `{ progressionEvents: [], milestones: [] }` |
+| `getActiveRun` + program match (`:95-96`) | run for `slp` found | — |
+| `SessionResult` (`:99-115`) | completed non-warmup sets only; null weight/reps become 0 | — |
+| `advance` → `saveRunState` (`:117-118`) | next state saved | — |
+| milestones (`:123-133`) | count completed workouts; record any new threshold | — |
+
+`workoutFlow.test.ts:56-66` executes exactly this two-tap trace with mocks and asserts `advance` and `saveRunState` each ran once.

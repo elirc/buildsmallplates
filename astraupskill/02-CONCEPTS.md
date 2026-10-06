@@ -1,17 +1,53 @@
 # Concepts behind the change
 
-Idempotency is separate from validation. Finishing an in-progress row should be safe to retry, while adding a set intentionally creates another row. The new finish boolean lets the service distinguish those operations. It does not provide optimistic locking or multi-device conflict resolution; a synchronized product would need revision predicates and conflict outcomes.
+## 1. A mutation contract has four observable parts
 
-TypeScript documents intended callers, but calculations can still produce `NaN`. SQL stays parameterized: `UPDATE set_entries SET actual_reps = ? WHERE id = ?` with `[8, 's1']`. `createWorkout` groups parent, entry, and set inserts in one transaction; a failed child insert must not leave a half-created parent. A transaction protects database state, while `bump` tells readers to refresh committed state.
+For every repository write, a good test names all four:
 
-The mutation contract has four observable dimensions: input acceptance, SQL execution, durable row state, and notification. A good test names all four. For a valid weight edit, acceptance is yes, SQL executes once, the row reads the new weight, and one subscriber callback runs. For a stale id, acceptance is yes, SQL executes once, the affected count is zero, the row set is unchanged, and the callback does not run. For NaN, acceptance is no, SQL executes zero times, state is unchanged, and callbacks do not run. This vocabulary prevents a vague “it worked” conclusion.
+| Case | Accepted? | SQL calls | Row afterwards | Notifications |
+|---|---|---|---|---|
+| `updateSet('s1', { actualReps: 8 })`, row exists | yes | 1 | reps = 8 | 1 |
+| same patch, id missing | yes | 1 (`changes: 0`) | unchanged | 0, returns `false` |
+| `updateSet('s1', { actualReps: 2.5 })` | no — throws | 0 | unchanged | 0 |
+| `updateSet('s1', {})` or only `undefined` values | yes | 0 | unchanged | 0, returns `false` (`repos.ts:462`) |
 
-A repository boolean is also a concurrency hint. In a local-only app, another screen can delete a row between rendering and tapping. The false result tells the caller that its copy was stale. It is not optimistic locking: there is no version predicate in the SQL and no merge protocol. If the product later syncs across devices, the contract would need a revision or updated-at condition and a conflict outcome. Good documentation records that boundary instead of implying stronger guarantees.
+"It worked" is not a test result; a row in this table is.
 
-CRUD means create, read, update, and delete. In this app, create is `createWorkout` plus its nested entries and sets; read is `getWorkout` or `listCompletedWorkouts`; update is usually `updateSet`; delete includes set, entry, and workout removal. Each operation has a contract beyond “SQL ran”. An update should identify a row, accept valid values, and tell the caller whether anything changed.
+## 2. Values are parameters; columns come from an allow-list
 
-`runSync` uses a parameter array for values. The SQL statement is fixed while user data remains a parameter, which avoids quoting mistakes and injection. Column names cannot safely be parameters, so `updateSet` chooses columns from a fixed mapping. The patch keeps that allow-list and validates numeric values before executing the statement.
+`runSync(sql, params)` binds every value as a `?` placeholder, so a note containing `'; DROP TABLE` is just text. Column names cannot be parameters, so `updateSet` builds `SET actual_reps = ?, rpe = ?` only from its own `mapping` object (`repos.ts:439-447`). A key the caller invents (`nickname`) is never looked at — the loop iterates the mapping, not the caller's object. The test at `src/db/__tests__/repos-mutations.test.ts:83-91` pins that.
 
-`changes` is an affected-row count supplied by SQLite. Returning `false` for zero changes makes missing ids observable and prevents a false `bump`. This matters because subscribers treat a bump as evidence that cached data is stale. A notification for a no-op causes needless work and can hide stale-id bugs.
+## 3. Absent, `undefined`, `null`, and `0` mean different things
 
-Transactions group writes that must succeed together. `createWorkout`, `addEntryToWorkout`, `startRun`, and `setActiveGym` already use `withTransactionSync`. The patch does not pretend that separate calls in `completeWorkout` are one transaction; a future improvement could move finish, progression, and milestone writes into one repository transaction. Validation belongs near storage because multiple screens can call the same mutation, while presentation belongs in the screen. The policy here rejects `NaN`, infinity, negative numbers, and fractional reps. It permits null to clear an optional field. RPE is capped at 10, matching `RpeKeyboard`. These are persistence checks, not a complete fitness model. Test the distinction in [05-PRACTICE.md](05-PRACTICE.md).
+| Patch value for `actualReps` | Effect |
+|---|---|
+| key absent | column untouched |
+| `undefined` | column untouched (`repos.ts:454`) |
+| `null` | column set to NULL — a deliberate clear |
+| `0` | validated, then written; zero is not "falsy, skip" |
+
+A form layer that sends every untouched field as `null` turns "no change" into "clear everything"; one that filters with `if (value)` silently drops a legitimate zero.
+
+## 4. Validation belongs at the storage boundary
+
+TypeScript says `actualReps: number`, but `NaN`, `Infinity`, and `8.5` are all numbers. Several screens call `updateSet`, so the repository is the one place every write passes. `assertValidSetNumber` (`src/core/setValidation.ts:4-10`) rejects non-finite values, negatives, fractional reps, and RPE above 10. `note`, `kind`, `isFailure`, and `completedAt` skip it (`repos.ts:450`); `completedAt` is numeric but is a timestamp, not a set measurement.
+
+Validation happens inside the same loop that collects columns, and the single `runSync` happens after the loop (`repos.ts:451-464`). A bad value late in the patch therefore throws before anything is written — there is no partial update.
+
+## 5. `changes` turns a missing row into an answer
+
+`runSync` returns SQLite's affected-row count. `changes === 0` means the id did not match — usually because the user acted on a screen whose row was deleted elsewhere. Returning `false` (instead of throwing) lets the screen decide: re-query, explain, close. Not bumping keeps subscribers from re-querying for nothing.
+
+This is **not** optimistic locking: the `WHERE` clause has only the id, so two edits to the same existing row both succeed and the last one wins. In a single-process local app that is acceptable; a synced product would need a revision column in the predicate.
+
+## 6. Transactions vs. notifications
+
+`createWorkout` wraps the workout, entry, and set inserts in `withTransactionSync` (`repos.ts:409-428`), so a failed set insert cannot leave an empty parent. `bump()` runs after the transaction, telling readers that committed state changed.
+
+Synchronous does not mean atomic. `completeWorkout` performs `finishWorkout`, then `saveRunState`, then `recordMilestone` calls — each its own statement. If `saveRunState` throws, the workout stays completed and the next Finish returns early, so the progression is never applied. See [extended-course/02-completion-gap.md](extended-course/02-completion-gap.md) and Exercise 6.
+
+## 7. Idempotency is per operation
+
+Finishing a workout should be safe to repeat: the second call is a no-op returning `false`. Adding a set should **not** be idempotent: two taps mean two sets. The boolean from `finishWorkout` is what lets `completeWorkout` tell "I finished it" from "it was already finished" and skip progression the second time.
+
+`finishWorkout` decides with a read (`repos.ts:524-525`) and then updates by id without checking `changes` (`:526-529`). Inside one JavaScript thread nothing can run between those two lines, so it is correct today; folding the condition into the SQL (`AND is_completed = 0`) and checking `changes` would keep it correct if the write path ever became asynchronous. That is Exercise 5.
